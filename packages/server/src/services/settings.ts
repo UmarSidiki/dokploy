@@ -20,6 +20,9 @@ import {
 export interface IUpdateData {
 	latestVersion: string | null;
 	updateAvailable: boolean;
+	/** Docker tag to pull when it differs from `latestVersion` (custom images). */
+	imageTag?: string;
+	imageDigest?: string;
 }
 
 export const DEFAULT_UPDATE_DATA: IUpdateData = {
@@ -30,6 +33,17 @@ export const DEFAULT_UPDATE_DATA: IUpdateData = {
 /** Returns current Dokploy docker image tag or `latest` by default. */
 export const getDokployImageTag = () => {
 	return process.env.RELEASE_TAG || "latest";
+};
+
+/**
+ * Full image reference (repository + tag) for this Dokploy instance.
+ *
+ * Set DOKPLOY_IMAGE to a custom registry/repository to keep the panel pinned to
+ * a self-built image. Without it this resolves to upstream `dokploy/dokploy`.
+ */
+export const getDokployImage = (tag: string = getDokployImageTag()) => {
+	const repository = process.env.DOKPLOY_IMAGE || "dokploy/dokploy";
+	return `${repository}:${tag}`;
 };
 
 /** Returns Dokploy docker service image digest */
@@ -503,7 +517,7 @@ export const reloadDockerResource = async (
 				imageTag = currentImageTag;
 			}
 
-			command = `docker service update --force --image dokploy/dokploy:${imageTag} ${resourceName}`;
+			command = `docker service update --force --image ${getDokployImage(imageTag)} ${resourceName}`;
 		} else {
 			command = `docker service update --force ${resourceName}`;
 		}
