@@ -20,9 +20,6 @@ import {
 export interface IUpdateData {
 	latestVersion: string | null;
 	updateAvailable: boolean;
-	/** Docker tag to pull when it differs from `latestVersion` (custom images). */
-	imageTag?: string;
-	imageDigest?: string;
 }
 
 export const DEFAULT_UPDATE_DATA: IUpdateData = {
@@ -32,21 +29,7 @@ export const DEFAULT_UPDATE_DATA: IUpdateData = {
 
 /** Returns current Dokploy docker image tag or `latest` by default. */
 export const getDokployImageTag = () => {
-	return process.env.DOKPLOY_IMAGE
-		? process.env.DOKPLOY_UPDATE_TAG || "latest"
-		: process.env.RELEASE_TAG || "latest";
-};
-
-/**
- * Full image reference (repository + tag) for this Dokploy instance.
- *
- * Set DOKPLOY_IMAGE to a custom registry/repository to keep the panel pinned to
- * a self-built image. Without it this resolves to upstream `dokploy/dokploy`,
- * which is the default drop-in behaviour.
- */
-export const getDokployImage = (tag: string = getDokployImageTag()) => {
-	const repository = process.env.DOKPLOY_IMAGE || "dokploy/dokploy";
-	return `${repository}:${tag}`;
+	return process.env.RELEASE_TAG || "latest";
 };
 
 /** Returns Dokploy docker service image digest */
@@ -86,14 +69,6 @@ interface GhcrImageInfo {
 	version: string | null;
 }
 
-/**
- * Returns the manifest digest published for `tag` in GHCR, plus the version the
- * CI build stamped into the `org.opencontainers.image.version` label.
- *
- * Image digests are content-addressed, so comparing the digest against the
- * running service digest tells us whether a newer build of a custom image
- * exists. Returns null when the registry is unsupported or the tag is missing.
- */
 const getGhcrImageInfo = async (
 	image: string,
 	tag: string,
@@ -131,7 +106,6 @@ const getGhcrImageInfo = async (
 		return null;
 	}
 
-	// The version label is cosmetic, so any failure here must not hide the update.
 	let version: string | null = null;
 	try {
 		const index = (await (
@@ -143,7 +117,9 @@ const getGhcrImageInfo = async (
 			}[];
 		};
 		const imageManifest = index.manifests?.find(
-			(m) => m.platform?.architecture && m.platform.architecture !== "unknown",
+			(manifest) =>
+				manifest.platform?.architecture &&
+				manifest.platform.architecture !== "unknown",
 		);
 		if (imageManifest) {
 			const manifest = (await (
@@ -167,6 +143,98 @@ const getGhcrImageInfo = async (
 	return { digest, version };
 };
 
+export interface ImagePullProgress {
+	status: string;
+	downloadedBytes: number;
+	totalBytes: number;
+	layersDone: number;
+	layersTotal: number;
+}
+
+interface PullEvent {
+	id?: string;
+	status?: string;
+	error?: string;
+	progressDetail?: { current?: number; total?: number };
+}
+
+export const pullDokployImage = async (
+	version: string,
+	onProgress: (progress: ImagePullProgress) => void,
+) => {
+	const layers = new Map<
+		string,
+		{ current: number; total: number; done: boolean }
+	>();
+	let status = "Starting download";
+
+	const report = () => {
+		let downloadedBytes = 0;
+		let totalBytes = 0;
+		let layersDone = 0;
+		for (const layer of layers.values()) {
+			downloadedBytes += layer.current;
+			totalBytes += layer.total;
+			if (layer.done) layersDone++;
+		}
+		onProgress({
+			status,
+			downloadedBytes,
+			totalBytes,
+			layersDone,
+			layersTotal: layers.size,
+		});
+	};
+
+	const stream = await docker.pull(`dokploy/dokploy:${version}`);
+	// docker.pull resolves before the download ends and reports errors in the stream.
+	await new Promise<void>((resolve, reject) => {
+		docker.modem.followProgress(
+			stream,
+			(error: Error | null, events: PullEvent[] = []) => {
+				const failed = events.find((event) => event.error);
+				if (error || failed) {
+					reject(error ?? new Error(failed?.error));
+				} else {
+					resolve();
+				}
+			},
+			(event: PullEvent) => {
+				if (event.error) return;
+				if (!event.id || !event.status) {
+					if (event.status) status = event.status;
+					report();
+					return;
+				}
+				const layer = layers.get(event.id) ?? {
+					current: 0,
+					total: 0,
+					done: false,
+				};
+				const { current, total } = event.progressDetail ?? {};
+				if (event.status === "Downloading" && total) {
+					layer.current = current ?? 0;
+					layer.total = total;
+					status = "Downloading";
+				} else if (event.status === "Download complete") {
+					layer.current = layer.total;
+				} else if (event.status === "Extracting") {
+					layer.current = layer.total;
+					status = "Extracting";
+				} else if (
+					event.status === "Pull complete" ||
+					event.status === "Already exists"
+				) {
+					layer.current = layer.total;
+					layer.done = true;
+				}
+				layers.set(event.id, layer);
+				report();
+			},
+		);
+	});
+};
+
 /** Returns latest version number and information whether server update is available by comparing current image's digest against digest for provided image tag via Docker hub API. */
 export const getUpdateData = async (
 	currentVersion: string,
@@ -174,8 +242,6 @@ export const getUpdateData = async (
 	try {
 		const currentImageTag = getDokployImageTag();
 
-		// A self-built image has no upstream version to compare against, so the
-		// only meaningful signal is whether the registry digest moved.
 		if (process.env.DOKPLOY_IMAGE) {
 			const currentDigest = await getServiceImageDigest();
 			const remote = await getGhcrImageInfo(
@@ -430,16 +496,14 @@ export const reloadDockerResource = async (
 	const resourceType = await getDockerResourceType(resourceName, serverId);
 	let command = "";
 	if (resourceType === "service") {
-		if (resourceName === "dokploy" && !process.env.DOKPLOY_IMAGE) {
+		if (resourceName === "dokploy") {
 			const currentImageTag = getDokployImageTag();
 			let imageTag = version;
 			if (currentImageTag === "canary" || currentImageTag === "feature") {
 				imageTag = currentImageTag;
 			}
 
-			command = `docker service update --force --image ${getDokployImage(
-				imageTag,
-			)} ${resourceName}`;
+			command = `docker service update --force --image dokploy/dokploy:${imageTag} ${resourceName}`;
 		} else {
 			command = `docker service update --force ${resourceName}`;
 		}
